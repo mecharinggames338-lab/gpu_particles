@@ -49,6 +49,11 @@ using GLboolean  = unsigned char;
 #define GL_COLOR_ATTACHMENT0        0x8CE0
 #define GL_FRAMEBUFFER              0x8D40
 #define GL_HALF_FLOAT               0x140B
+#define GL_LINEAR                   0x2601
+#define GL_TEXTURE_WRAP_S            0x2802
+#define GL_TEXTURE_WRAP_T            0x2803
+#define GL_CLAMP_TO_EDGE             0x812F
+#define GL_TEXTURE1                  0x84C1
 
 // prefixed pointers to avoid clashing with imgui's internal loader
 #define GLFN(ret, name, params) typedef ret (GLAPI *PFN_##name) params; PFN_##name glp_##name = nullptr;

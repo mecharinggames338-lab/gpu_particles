@@ -26,6 +26,7 @@ void main(){
   else if (uPalette == 1) col = grad(t, vec3(0.20,0.0,0.0),  vec3(1.0,0.3,0.0), vec3(1.0,0.8,0.0), vec3(1.0,1.0,0.9));
   else                    col = grad(t, vec3(0.0,0.10,0.0),  vec3(0.0,1.0,0.2), vec3(0.6,1.0,0.2), vec3(0.9,1.0,0.9));
 
-  // HDR color: tonemapping (ACES) is done in the fullscreen pass
-  fragColor = vec4(col * uBrightness, alpha);
+  // HDR color, premultiplied by alpha so additive GL_ONE/GL_ONE keeps the
+  // soft point falloff; tonemapping (ACES) happens in the composite pass
+  fragColor = vec4(col * uBrightness * alpha, alpha);
 }

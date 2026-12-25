@@ -14,6 +14,7 @@
 #include <sstream>
 #include <random>
 #include <cmath>
+#include <algorithm>
 
 static std::string readFile(const std::string& p){
   std::ifstream f(p, std::ios::binary);
@@ -62,31 +63,7 @@ static void dumpGLErrors(const char* where){
   while ((e = glp_glGetError()) != 0) fprintf(stderr, "[GL error] 0x%04X at %s\n", e, where);
 }
 
-// fullscreen tonemap pass (ACES): particles are rendered into an HDR buffer,
-// then the result is tone-mapped to the screen in a single pass
-static const char* TONEMAP_VS = R"GLSL(
-#version 450 core
-out vec2 vUV;
-void main(){
-  vec2 uv = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1)) * 2.0;
-  vUV = uv;
-  gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
-}
-)GLSL";
-
-static const char* TONEMAP_FS = R"GLSL(
-#version 450 core
-in vec2 vUV;
-uniform sampler2D uTex;
-out vec4 fragColor;
-vec3 aces(vec3 x){
-  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
-void main(){
-  vec3 c = texture(uTex, vUV).rgb;
-  fragColor = vec4(aces(c), 1.0);
-}
-)GLSL";
+// fullscreen post-fx shaders live in shaders/ (fullscreen.vert + decay/bright/blur/composite .frag)
 
 struct Particle { glm::vec4 pos; glm::vec4 vel; };
 
@@ -140,8 +117,14 @@ static std::vector<Particle> makePreset(int mode, int count){
 // ---- runtime state ----
 static int    g_count = 1000000;
 static GLuint g_ssbo = 0, g_vao = 0;
-static GLuint g_compProg = 0, g_drawProg = 0, g_toneProg = 0;
-static GLuint g_fboTex = 0, g_fbo = 0; static int g_fboW = -1, g_fboH = -1;
+static GLuint g_compProg = 0, g_drawProg = 0;
+static GLuint g_decayProg = 0, g_brightProg = 0, g_blurProg = 0, g_compositeProg = 0;
+// ping-pong HDR trail buffers: scene render target + motion trails
+static GLuint g_trailTex[2] = {0, 0}, g_trailFbo[2] = {0, 0};
+// half-resolution ping-pong buffers for the bloom blur chain
+static GLuint g_bloomTex[2] = {0, 0}, g_bloomFbo[2] = {0, 0};
+static int g_rtW = -1, g_rtH = -1;
+static int g_trailIdx = 0;
 static std::vector<Particle> g_cpu;
 
 // tunable params
@@ -153,6 +136,11 @@ static float p_brightness = 0.12f;
 static float p_mouseForce = 300.0f;
 static float p_maxSpeed = 140.0f;
 static int   p_palette = 0;
+// post-fx params
+static float p_trailDecay = 0.94f;
+static float p_bloomIntensity = 0.8f;
+static float p_bloomThreshold = 1.0f;
+static float p_exposure = 1.0f;
 
 // orbit camera
 static float camDist = 130.0f, camYaw = 0.7f, camPitch = 0.5f;
@@ -167,9 +155,52 @@ static void uploadParticles(){
   glp_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, g_ssbo);
 }
 
+// (re)create trail + bloom render targets; called on resize via the GLFW callback
+static void ensureRenderTargets(int w, int h){
+  if (w <= 0 || h <= 0 || (w == g_rtW && h == g_rtH)) return;
+  g_rtW = w; g_rtH = h;
+  const int hw = std::max(1, w / 2), hh = std::max(1, h / 2);
+  for (int i = 0; i < 2; i++){
+    if (!g_trailTex[i]) glp_glGenTextures(1, &g_trailTex[i]);
+    glp_glBindTexture(GL_TEXTURE_2D, g_trailTex[i]);
+    glp_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (!g_trailFbo[i]) glp_glGenFramebuffers(1, &g_trailFbo[i]);
+    glp_glBindFramebuffer(GL_FRAMEBUFFER, g_trailFbo[i]);
+    glp_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_trailTex[i], 0);
+  }
+  for (int i = 0; i < 2; i++){
+    if (!g_bloomTex[i]) glp_glGenTextures(1, &g_bloomTex[i]);
+    glp_glBindTexture(GL_TEXTURE_2D, g_bloomTex[i]);
+    glp_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, hw, hh, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    if (!g_bloomFbo[i]) glp_glGenFramebuffers(1, &g_bloomFbo[i]);
+    glp_glBindFramebuffer(GL_FRAMEBUFFER, g_bloomFbo[i]);
+    glp_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_bloomTex[i], 0);
+  }
+  glp_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static void clearTrails(){
+  if (!g_trailFbo[0]) return;
+  glp_glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+  for (int i = 0; i < 2; i++){
+    glp_glBindFramebuffer(GL_FRAMEBUFFER, g_trailFbo[i]);
+    glp_glClear(GL_COLOR_BUFFER_BIT);
+  }
+  glp_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 static void applyPreset(int mode){
   g_cpu = makePreset(mode, g_count);
   uploadParticles();
+  clearTrails();  // old trails must not hang in the air after a preset change
 }
 
 static ImVec4 paletteSwatch(int i){
@@ -207,10 +238,18 @@ int main(){
   checkLink(g_compProg, "compute");
   g_drawProg = linkProgram(vs, fs);
   checkLink(g_drawProg, "draw");
-  GLuint tv = compileShader(GL_VERTEX_SHADER, TONEMAP_VS);
-  GLuint tf = compileShader(GL_FRAGMENT_SHADER, TONEMAP_FS);
-  g_toneProg = linkProgram(tv, tf);
-  checkLink(g_toneProg, "tonemap");
+  // fullscreen post-fx passes share one vertex shader
+  GLuint fsVert = compileShader(GL_VERTEX_SHADER, readFile("shaders/fullscreen.vert"));
+  auto linkFS = [&](const char* fragFile)->GLuint{
+    GLuint f = compileShader(GL_FRAGMENT_SHADER, readFile(fragFile));
+    GLuint p = glp_glCreateProgram();
+    glp_glAttachShader(p, fsVert); glp_glAttachShader(p, f); glp_glLinkProgram(p);
+    return p;
+  };
+  g_decayProg     = linkFS("shaders/decay.frag");     checkLink(g_decayProg, "decay");
+  g_brightProg    = linkFS("shaders/bright.frag");    checkLink(g_brightProg, "bright");
+  g_blurProg      = linkFS("shaders/blur.frag");      checkLink(g_blurProg, "blur");
+  g_compositeProg = linkFS("shaders/composite.frag"); checkLink(g_compositeProg, "composite");
 
   // SSBO + VAO
   glp_glGenBuffers(1, &g_ssbo);
@@ -284,20 +323,8 @@ int main(){
   ImGui_ImplOpenGL3_Init("#version 330");
   glfwSetScrollCallback(win, [](GLFWwindow*, double, double dy){ camDist *= (dy > 0) ? 0.9f : 1.1f; });
 
-  // HDR render target (RGBA16F) for particles, recreated on resize
-  auto ensureFBO = [&](int w, int h){
-    if (w <= 0 || h <= 0 || (w == g_fboW && h == g_fboH)) return;
-    g_fboW = w; g_fboH = h;
-    if (!g_fboTex) glp_glGenTextures(1, &g_fboTex);
-    if (!g_fbo)    glp_glGenFramebuffers(1, &g_fbo);
-    glp_glBindTexture(GL_TEXTURE_2D, g_fboTex);
-    glp_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
-    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glp_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glp_glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);
-    glp_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_fboTex, 0);
-    dumpGLErrors("ensureFBO");
-  };
+  glfwSetFramebufferSizeCallback(win, [](GLFWwindow*, int w, int h){ ensureRenderTargets(w, h); });
+  { int w0 = 0, h0 = 0; glfwGetFramebufferSize(win, &w0, &h0); ensureRenderTargets(w0, h0); }
   dumpGLErrors("init");
 
   double lastX = 0, lastY = 0; bool haveLast = false;
@@ -315,11 +342,8 @@ int main(){
     fpsHistHead = (fpsHistHead + 1) % IM_ARRAYSIZE(fpsHist);
 
     int fbW, fbH; glfwGetFramebufferSize(win, &fbW, &fbH);
-    ensureFBO(fbW, fbH);
-    glp_glBindFramebuffer(GL_FRAMEBUFFER, g_fbo);  // particles go into the HDR buffer
-    glp_glViewport(0, 0, fbW, fbH);
-    glp_glClearColor(0.0f, 0.0f, 0.02f, 1.0f);
-    glp_glClear(GL_COLOR_BUFFER_BIT);
+    ensureRenderTargets(fbW, fbH);
+    const int curr = g_trailIdx, prev = 1 - g_trailIdx;
 
     // camera
     glm::vec3 eye = glm::vec3(
@@ -368,6 +392,10 @@ int main(){
     bool hNow = glfwGetKey(win, GLFW_KEY_H) == GLFW_PRESS;
     if (hNow && !hPrev) showUI = !showUI;
     hPrev = hNow;
+    static bool cPrev = false;
+    bool cNow = glfwGetKey(win, GLFW_KEY_C) == GLFW_PRESS;
+    if (cNow && !cPrev) clearTrails();
+    cPrev = cNow;
 
     // ---- compute pass: runs every frame unless paused ----
     if (!paused){
@@ -391,7 +419,20 @@ int main(){
       if (frameNo <= 2) dumpGLErrors("compute");
     }
 
-    // ---- draw pass ----
+    // ---- trail pass 1: fade the previous frame into the current trail buffer ----
+    glp_glBindFramebuffer(GL_FRAMEBUFFER, g_trailFbo[curr]);
+    glp_glViewport(0, 0, fbW, fbH);
+    glp_glDisable(GL_BLEND);
+    glp_glUseProgram(g_decayProg);
+    glp_glActiveTexture(GL_TEXTURE0);
+    glp_glBindTexture(GL_TEXTURE_2D, g_trailTex[prev]);
+    glp_glUniform1i(glp_glGetUniformLocation(g_decayProg, "uTex"), 0);
+    glp_glUniform1f(glp_glGetUniformLocation(g_decayProg, "uDecay"), p_trailDecay);
+    glp_glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // ---- trail pass 2: current particles, additive, on top of the faded frame ----
+    glp_glEnable(GL_BLEND);
+    glp_glBlendFunc(GL_ONE, GL_ONE);
     glp_glUseProgram(g_drawProg);
     glp_glUniformMatrix4fv(glp_glGetUniformLocation(g_drawProg, "uView"), 1, GL_FALSE, glm::value_ptr(view));
     glp_glUniformMatrix4fv(glp_glGetUniformLocation(g_drawProg, "uProj"), 1, GL_FALSE, glm::value_ptr(proj));
@@ -403,16 +444,52 @@ int main(){
     glp_glDrawArrays(GL_POINTS, 0, g_count);
     if (frameNo <= 2) dumpGLErrors("draw");
 
-    // ---- fullscreen ACES tonemap pass to the screen ----
+    // ---- bloom: extract bright pixels into the half-res buffer ----
+    const int hw = std::max(1, fbW / 2), hh = std::max(1, fbH / 2);
+    glp_glBindFramebuffer(GL_FRAMEBUFFER, g_bloomFbo[0]);
+    glp_glViewport(0, 0, hw, hh);
+    glp_glDisable(GL_BLEND);
+    glp_glUseProgram(g_brightProg);
+    glp_glActiveTexture(GL_TEXTURE0);
+    glp_glBindTexture(GL_TEXTURE_2D, g_trailTex[curr]);
+    glp_glUniform1i(glp_glGetUniformLocation(g_brightProg, "uTex"), 0);
+    glp_glUniform1f(glp_glGetUniformLocation(g_brightProg, "uThreshold"), p_bloomThreshold);
+    glp_glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    // ---- bloom: 4 iterations of separable Gaussian blur (8 passes, H+V) ----
+    for (int i = 0; i < 4; i++){
+      const float radius = 1.0f + 0.75f * (float)i;  // widen the blur each iteration
+      glp_glBindFramebuffer(GL_FRAMEBUFFER, g_bloomFbo[1]);
+      glp_glUseProgram(g_blurProg);
+      glp_glActiveTexture(GL_TEXTURE0);
+      glp_glBindTexture(GL_TEXTURE_2D, g_bloomTex[0]);
+      glp_glUniform1i(glp_glGetUniformLocation(g_blurProg, "uTex"), 0);
+      glp_glUniform2f(glp_glGetUniformLocation(g_blurProg, "uDir"), radius / (float)hw, 0.0f);
+      glp_glDrawArrays(GL_TRIANGLES, 0, 3);
+
+      glp_glBindFramebuffer(GL_FRAMEBUFFER, g_bloomFbo[0]);
+      glp_glBindTexture(GL_TEXTURE_2D, g_bloomTex[1]);
+      glp_glUniform2f(glp_glGetUniformLocation(g_blurProg, "uDir"), 0.0f, radius / (float)hh);
+      glp_glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    // ---- composite to screen: scene + bloom, exposure, ACES, gamma ----
     glp_glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glp_glViewport(0, 0, fbW, fbH);
     glp_glDisable(GL_BLEND);
-    glp_glUseProgram(g_toneProg);
+    glp_glUseProgram(g_compositeProg);
     glp_glActiveTexture(GL_TEXTURE0);
-    glp_glBindTexture(GL_TEXTURE_2D, g_fboTex);
-    glp_glUniform1i(glp_glGetUniformLocation(g_toneProg, "uTex"), 0);
+    glp_glBindTexture(GL_TEXTURE_2D, g_trailTex[curr]);
+    glp_glUniform1i(glp_glGetUniformLocation(g_compositeProg, "uScene"), 0);
+    glp_glActiveTexture(GL_TEXTURE1);
+    glp_glBindTexture(GL_TEXTURE_2D, g_bloomTex[0]);
+    glp_glUniform1i(glp_glGetUniformLocation(g_compositeProg, "uBloom"), 1);
+    glp_glUniform1f(glp_glGetUniformLocation(g_compositeProg, "uIntensity"), p_bloomIntensity);
+    glp_glUniform1f(glp_glGetUniformLocation(g_compositeProg, "uExposure"), p_exposure);
     glp_glDrawArrays(GL_TRIANGLES, 0, 3);
-    glp_glEnable(GL_BLEND);
+    glp_glActiveTexture(GL_TEXTURE0);
+
+    g_trailIdx = prev;  // ping-pong swap for the next frame
 
     static bool errDumped = false;
     if (!errDumped){ errDumped = true; dumpGLErrors("end-of-frame"); }
@@ -444,6 +521,7 @@ int main(){
         row("Пробел",         "пауза / продолжить");
         row("R",              "сброс камеры");
         row("H",              "скрыть / показать интерфейс");
+        row("C",              "очистить шлейфы");
         ImGui::EndTable();
       }
       if (paused) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "ПАУЗА");
@@ -475,6 +553,12 @@ int main(){
         ImGui::SetCursorScreenPos(ImVec2(p0.x + 24.0f, p0.y));
         const char* pals[] = { "Космос", "Огонь", "Матрица" };
         ImGui::Combo("Палитра", &p_palette, pals, IM_ARRAYSIZE(pals));
+      }
+      if (ImGui::CollapsingHeader("Эффекты", ImGuiTreeNodeFlags_DefaultOpen)){
+        ImGui::SliderFloat("Длина шлейфов (Trail Decay)", &p_trailDecay, 0.0f, 0.98f);
+        ImGui::SliderFloat("Интенсивность Bloom", &p_bloomIntensity, 0.0f, 2.5f);
+        ImGui::SliderFloat("Порог свечения", &p_bloomThreshold, 0.5f, 3.0f);
+        ImGui::SliderFloat("Экспозиция", &p_exposure, 0.5f, 3.0f);
       }
       if (ImGui::CollapsingHeader("Пресеты", ImGuiTreeNodeFlags_DefaultOpen)){
         if (ImGui::Button("Галактика"))     applyPreset(0); ImGui::SameLine();
