@@ -1,0 +1,23 @@
+# Директории сборки
+build/
+out/
+cmake-build-*/
+_deps/
+
+# IDE
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Артефакты сборки
+*.exe
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Артефакты времени выполнения
+*.log
+imgui.ini
