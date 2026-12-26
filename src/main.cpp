@@ -4,6 +4,7 @@
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
+#include "audio.h"
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -141,6 +142,10 @@ static float p_trailDecay = 0.94f;
 static float p_bloomIntensity = 0.8f;
 static float p_bloomThreshold = 1.0f;
 static float p_exposure = 1.0f;
+// audio reactive params
+static bool  p_audioReactive = true;
+static int   p_audioSource = 0;   // 0 = system loopback, 1 = file (drag & drop)
+static float p_audioGain = 1.0f;
 
 // orbit camera
 static float camDist = 130.0f, camYaw = 0.7f, camPitch = 0.5f;
@@ -327,6 +332,24 @@ int main(){
   { int w0 = 0, h0 = 0; glfwGetFramebufferSize(win, &w0, &h0); ensureRenderTargets(w0, h0); }
   dumpGLErrors("init");
 
+  // audio: init context, start loopback by default, drag & drop for files
+  if (audio::init() && p_audioReactive && p_audioSource == 0) audio::startLoopback();
+  glfwSetDropCallback(win, [](GLFWwindow*, int count, const char** paths){
+    for (int i = 0; i < count; i++){
+      std::string p = paths[i];
+      std::string ext;
+      const size_t dot = p.find_last_of('.');
+      if (dot != std::string::npos) ext = p.substr(dot);
+      std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
+      if (ext == ".mp3" || ext == ".wav" || ext == ".flac"){
+        p_audioSource = 1;
+        p_audioReactive = true;
+        audio::startFile(p);
+        break;
+      }
+    }
+  });
+
   double lastX = 0, lastY = 0; bool haveLast = false;
   double prevT = glfwGetTime();
   int frames = 0; double fpsTimer = 0; float fps = 0, frameMs = 0;
@@ -397,6 +420,18 @@ int main(){
     if (cNow && !cPrev) clearTrails();
     cPrev = cNow;
 
+    // ---- audio reactive: source management + band analysis ----
+    static int prevSource = -1; static bool prevReactive = false;
+    if (p_audioReactive != prevReactive || p_audioSource != prevSource){
+      prevReactive = p_audioReactive; prevSource = p_audioSource;
+      if (!p_audioReactive){ audio::stopLoopback(); audio::stopFile(); }
+      else if (p_audioSource == 0){ audio::stopFile(); audio::startLoopback(); }
+      else { audio::stopLoopback(); }
+    }
+    audio::Bands ab{};
+    if (p_audioReactive) ab = audio::update(p_audioGain);
+    const float aReact = p_audioReactive ? 1.0f : 0.0f;
+
     // ---- compute pass: runs every frame unless paused ----
     if (!paused){
       glp_glUseProgram(g_compProg);
@@ -413,6 +448,10 @@ int main(){
       glp_glUniform1i(glp_glGetUniformLocation(g_compProg, "uMouseMode"), mouseMode);
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uMouseRadius"), 40.0f);
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uBound"), 400.0f);
+      glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioBass"), ab.bass);
+      glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioMid"), ab.mid);
+      glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioHigh"), ab.high);
+      glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioReact"), aReact);
       glp_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, g_ssbo);
       glp_glDispatchCompute((GLuint)((g_count + 255) / 256), 1, 1);
       glp_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
@@ -440,6 +479,9 @@ int main(){
     glp_glUniform1f(glp_glGetUniformLocation(g_drawProg, "uMaxSpeed"), p_maxSpeed);
     glp_glUniform1f(glp_glGetUniformLocation(g_drawProg, "uBrightness"), p_brightness);
     glp_glUniform1i(glp_glGetUniformLocation(g_drawProg, "uPalette"), p_palette);
+    glp_glUniform1f(glp_glGetUniformLocation(g_drawProg, "uAudioBass"), ab.bass);
+    glp_glUniform1f(glp_glGetUniformLocation(g_drawProg, "uAudioHigh"), ab.high);
+    glp_glUniform1f(glp_glGetUniformLocation(g_drawProg, "uAudioReact"), aReact);
     glp_glBindVertexArray(g_vao);
     glp_glDrawArrays(GL_POINTS, 0, g_count);
     if (frameNo <= 2) dumpGLErrors("draw");
@@ -486,6 +528,8 @@ int main(){
     glp_glUniform1i(glp_glGetUniformLocation(g_compositeProg, "uBloom"), 1);
     glp_glUniform1f(glp_glGetUniformLocation(g_compositeProg, "uIntensity"), p_bloomIntensity);
     glp_glUniform1f(glp_glGetUniformLocation(g_compositeProg, "uExposure"), p_exposure);
+    glp_glUniform1f(glp_glGetUniformLocation(g_compositeProg, "uAudioHigh"), ab.high);
+    glp_glUniform1f(glp_glGetUniformLocation(g_compositeProg, "uAudioReact"), aReact);
     glp_glDrawArrays(GL_TRIANGLES, 0, 3);
     glp_glActiveTexture(GL_TEXTURE0);
 
@@ -522,6 +566,7 @@ int main(){
         row("R",              "сброс камеры");
         row("H",              "скрыть / показать интерфейс");
         row("C",              "очистить шлейфы");
+        row("Drag&Drop",      "перетащите MP3/WAV в окно для воспроизведения");
         ImGui::EndTable();
       }
       if (paused) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "ПАУЗА");
@@ -560,6 +605,25 @@ int main(){
         ImGui::SliderFloat("Порог свечения", &p_bloomThreshold, 0.5f, 3.0f);
         ImGui::SliderFloat("Экспозиция", &p_exposure, 0.5f, 3.0f);
       }
+      if (ImGui::CollapsingHeader("Аудио / Audio Reactive", ImGuiTreeNodeFlags_DefaultOpen)){
+        ImGui::Checkbox("Включить реакцию на звук", &p_audioReactive);
+        const char* srcs[] = { "Системный звук (Loopback)", "Файл (Drag & Drop)" };
+        ImGui::Combo("Источник", &p_audioSource, srcs, IM_ARRAYSIZE(srcs));
+        if (p_audioSource == 1){
+          if (audio::fileActive()){
+            ImGui::Text("Трек: %s", audio::currentTrack().c_str());
+            if (ImGui::Button(audio::filePaused() ? "Продолжить" : "Пауза")) audio::pauseFile(!audio::filePaused());
+            ImGui::SameLine();
+            if (ImGui::Button("Стоп")) audio::stopFile();
+          } else {
+            ImGui::TextDisabled("Перетащите MP3/WAV в окно для воспроизведения");
+          }
+        }
+        ImGui::SliderFloat("Чувствительность (Audio Gain)", &p_audioGain, 0.0f, 3.0f);
+        ImGui::ProgressBar(ab.bass, ImVec2(-1.0f, 0.0f), "Bass");
+        ImGui::ProgressBar(ab.mid,  ImVec2(-1.0f, 0.0f), "Mid");
+        ImGui::ProgressBar(ab.high, ImVec2(-1.0f, 0.0f), "High");
+      }
       if (ImGui::CollapsingHeader("Пресеты", ImGuiTreeNodeFlags_DefaultOpen)){
         if (ImGui::Button("Галактика"))     applyPreset(0); ImGui::SameLine();
         if (ImGui::Button("Сфера"))         applyPreset(1); ImGui::SameLine();
@@ -589,6 +653,7 @@ int main(){
     glfwPollEvents();
   }
 
+  audio::shutdown();
   ImGui_ImplOpenGL3_Shutdown();
   ImGui_ImplGlfw_Shutdown();
   ImGui::DestroyContext();

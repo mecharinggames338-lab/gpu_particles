@@ -17,6 +17,10 @@ uniform float uMouseForce;
 uniform int   uMouseMode;   // 0 none, 1 attract, 2 repel
 uniform float uMouseRadius;
 uniform float uBound;
+uniform float uAudioBass;
+uniform float uAudioMid;
+uniform float uAudioHigh;
+uniform float uAudioReact;
 
 float hash13(vec3 p){
   p = fract(p * 0.3183099 + 0.1);
@@ -61,13 +65,17 @@ void main(){
   vec3 pos = P.pos.xyz;
   vec3 vel = P.vel.xyz;
 
-  // central gravity
+  // central gravity (bass boosts it on drum hits)
   float r = length(pos);
   vec3 toC = -pos / max(r, 1e-4);
-  vel += toC * (uCentralGravity / (r*r + 4.0)) * uDelta;
+  float react = uAudioReact;
+  vel += toC * (uCentralGravity / (r*r + 4.0)) * uDelta * (1.0 + react * uAudioBass * 2.0);
+  // bass: impulse radial wave from the center
+  vel -= toC * react * uAudioBass * 60.0 * uDelta;
 
-  // curl-noise turbulence
-  vel += curlNoise(pos * 0.06 + vec3(0.0, 0.0, uTime * 0.15)) * uTurbulence * uDelta;
+  // curl-noise turbulence (mid strengthens it, high adds shimmer)
+  float freq = 0.06 + react * uAudioHigh * 0.03;
+  vel += curlNoise(pos * freq + vec3(0.0, 0.0, uTime * 0.15)) * uTurbulence * (1.0 + react * uAudioMid * 2.0) * uDelta;
 
   // mouse ray interaction
   if (uMouseMode != 0){

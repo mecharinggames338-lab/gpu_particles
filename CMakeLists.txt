@@ -31,8 +31,16 @@ FetchContent_Declare(imgui
   GIT_TAG docking)
 FetchContent_MakeAvailable(imgui)
 
+# --- miniaudio (single-header audio: WASAPI loopback + file playback) ---
+# the repo has no CMakeLists.txt, so populate only and take the header dir
+FetchContent_Declare(miniaudio
+  GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+  GIT_TAG 0.11.26)
+FetchContent_Populate(miniaudio)
+
 add_executable(gpu_particles
   src/main.cpp
+  src/audio.cpp
   ${imgui_SOURCE_DIR}/imgui.cpp
   ${imgui_SOURCE_DIR}/imgui_draw.cpp
   ${imgui_SOURCE_DIR}/imgui_tables.cpp
@@ -42,7 +50,8 @@ add_executable(gpu_particles
 
 target_include_directories(gpu_particles PRIVATE
   ${imgui_SOURCE_DIR}
-  ${imgui_SOURCE_DIR}/backends)
+  ${imgui_SOURCE_DIR}/backends
+  ${miniaudio_SOURCE_DIR})
 
 target_link_libraries(gpu_particles PRIVATE glfw glm::glm)
 
