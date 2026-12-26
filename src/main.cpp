@@ -136,10 +136,12 @@ static int g_rtW = -1, g_rtH = -1;
 static int g_trailIdx = 0;
 static std::vector<Particle> g_cpu;
 
-// ---- black holes: up to 16 stationary gravity centers ----
+// ---- black holes: up to 16 gravity centers (static or N-body dynamic) ----
 struct BlackHole {
   glm::vec4 posAndMass;     // xyz = position, w = mass
   glm::vec4 colorAndFlags;  // xyz = disk color, w = flags (+1 attract / -1 repel / 0 off)
+  glm::vec3 vel{0.0f};      // N-body velocity (CPU only, not uploaded to the GPU)
+  bool pinned = false;      // hold the hole in place: physics skips it
 };
 static BlackHole g_bhs[16];
 static float     g_bhSpin[16];
@@ -150,13 +152,21 @@ static int       g_dragBH = -1;   // being dragged
 static int       g_mouseMode = 1; // 1 = normal cursor, 2 = place / move holes
 static GLuint    g_bhUbo = 0, g_bhProg = 0;
 static float     g_bhStaging[16 * 8 + 16];  // 16 holes * (posAndMass + colorAndFlags) + spin
+// N-body dynamics of the holes themselves (CPU side)
+static bool  p_bhNBody = true;     // dynamic orbits around the common center of mass
+static float p_bhNBodyG = 60.0f;   // gravity between the holes
+static float p_bhSoftening = 2.0f; // collision softening for hole-hole pairs
+static bool  p_bhAutoOrbit = true; // tangential spawn velocity for new holes
 
 static int addBlackHole(const glm::vec3& pos, float mass = 2.5f, float spin = 1.0f,
-                        const glm::vec3& col = glm::vec3(1.0f, 0.55f, 0.15f), float flags = 1.0f){
+                        const glm::vec3& col = glm::vec3(1.0f, 0.55f, 0.15f), float flags = 1.0f,
+                        const glm::vec3& vel = glm::vec3(0.0f)){
   if (g_bhCount >= 16) return -1;
   BlackHole& bh = g_bhs[g_bhCount];
   bh.posAndMass = glm::vec4(pos, mass);
   bh.colorAndFlags = glm::vec4(col, flags);
+  bh.vel = vel;
+  bh.pinned = false;
   g_bhSpin[g_bhCount] = spin;
   return g_bhCount++;
 }
@@ -172,15 +182,25 @@ static void removeBlackHole(int i){
 static void clearBlackHoles(){ g_bhCount = 0; g_selBH = -1; g_dragBH = -1; g_hoverBH = -1; }
 static void presetBinary(){
   clearBlackHoles();
-  addBlackHole(glm::vec3(-7.0f, 0.0f, 0.0f), 3.0f,  1.0f, glm::vec3(1.00f, 0.55f, 0.15f),  1.0f);
-  addBlackHole(glm::vec3( 7.0f, 0.0f, 0.0f), 3.0f, -1.0f, glm::vec3(0.35f, 0.75f, 1.00f),  1.0f);
+  const float R = 7.0f, M = 3.0f;
+  // circular orbit of two equal masses: v = sqrt(G_bh * M / (4 * R))
+  const float v = std::sqrt(p_bhNBodyG * M / (4.0f * R));
+  addBlackHole(glm::vec3(-R, 0.0f, 0.0f), M,  1.0f, glm::vec3(1.00f, 0.55f, 0.15f),  1.0f, glm::vec3(0.0f, 0.0f,  v));
+  addBlackHole(glm::vec3( R, 0.0f, 0.0f), M, -1.0f, glm::vec3(0.35f, 0.75f, 1.00f),  1.0f, glm::vec3(0.0f, 0.0f, -v));
 }
 static void presetTriangle(){
   clearBlackHoles();
+  const float R = 8.0f, M = 2.5f;
+  // equilateral triangle spinning about the common center of mass:
+  // v^2 = G_bh * M / (sqrt(3) * R)
+  const float v = std::sqrt(p_bhNBodyG * M / (1.7320508f * R));
   for (int i = 0; i < 3; i++){
     float a = 1.5707963f + i * 2.0943951f;
-    addBlackHole(glm::vec3(std::cos(a) * 8.0f, 0.0f, std::sin(a) * 8.0f), 2.5f, 1.0f,
-                 glm::vec3(1.0f, 0.5f, 0.2f), 1.0f);
+    glm::vec3 p(std::cos(a) * R, 0.0f, std::sin(a) * R);
+    // tangential direction of a rotation about the +Y axis: (0,1,0) x p
+    glm::vec3 t(p.z, 0.0f, -p.x);
+    glm::vec3 vel = t / glm::length(t) * v;
+    addBlackHole(p, M, 1.0f, glm::vec3(1.0f, 0.5f, 0.2f), 1.0f, vel);
   }
 }
 static void uploadBlackHoles(){
@@ -194,6 +214,50 @@ static void uploadBlackHoles(){
   }
   glp_glBindBuffer(GL_UNIFORM_BUFFER, g_bhUbo);
   glp_glBufferData(GL_UNIFORM_BUFFER, sizeof(g_bhStaging), g_bhStaging, GL_DYNAMIC_COPY);
+}
+
+// pairwise N-body acceleration on hole i (Plummer-softened, sign of the other hole)
+static void bhAccel(int i, glm::vec3& out){
+  out = glm::vec3(0.0f);
+  const BlackHole& a = g_bhs[i];
+  const float soft2 = p_bhSoftening * p_bhSoftening;
+  for (int j = 0; j < g_bhCount; j++){
+    if (j == i) continue;
+    const BlackHole& b = g_bhs[j];
+    const float mj = b.posAndMass.w;
+    if (mj == 0.0f) continue;
+    glm::vec3 r = glm::vec3(b.posAndMass) - glm::vec3(a.posAndMass);
+    const float d2 = glm::dot(r, r) + soft2;
+    // F = G_bh * m_i * m_j / (r^2 + softening^2); the other hole's sign decides
+    // whether it pulls (attractor) or pushes (repulsor)
+    out += r * (p_bhNBodyG * mj * b.colorAndFlags.w / (d2 * std::sqrt(d2)));
+  }
+  // weak returning barrier so the holes never leave the camera view
+  const float r = glm::length(glm::vec3(a.posAndMass));
+  if (r > 25.0f) out -= glm::vec3(a.posAndMass) / r * (r - 25.0f) * 1.5f;
+}
+
+// Velocity Verlet with 4 substeps; pinned / dragged holes are frozen
+static void stepBlackHoles(float dt){
+  if (!p_bhNBody || g_bhCount == 0) return;
+  const int SUB = 4;
+  const float h = dt / (float)SUB;
+  glm::vec3 aOld[16], aNew[16];
+  for (int i = 0; i < g_bhCount; i++) bhAccel(i, aOld[i]);
+  for (int s = 0; s < SUB; s++){
+    for (int i = 0; i < g_bhCount; i++){
+      BlackHole& bh = g_bhs[i];
+      if (bh.pinned || i == g_dragBH){ bh.vel = glm::vec3(0.0f); continue; }
+      bh.posAndMass += glm::vec4(bh.vel * h + aOld[i] * (0.5f * h * h), 0.0f);
+    }
+    for (int i = 0; i < g_bhCount; i++) bhAccel(i, aNew[i]);
+    for (int i = 0; i < g_bhCount; i++){
+      BlackHole& bh = g_bhs[i];
+      if (bh.pinned || i == g_dragBH) continue;
+      bh.vel += (aOld[i] + aNew[i]) * (0.5f * h);
+      aOld[i] = aNew[i];
+    }
+  }
 }
 
 // tunable params
@@ -491,7 +555,24 @@ int main(){
         if (lmb && !m2LmbPrev){
           if (g_hoverBH >= 0) g_dragBH = g_hoverBH;
           else if (g_bhCount < 16){
-            int idx = addBlackHole(rayOrigin + rayDir * camDist);
+            // optional auto-orbit: tangential velocity around the common center of mass
+            glm::vec3 pos = rayOrigin + rayDir * camDist;
+            glm::vec3 vel(0.0f);
+            if (p_bhAutoOrbit && g_bhCount > 0){
+              glm::vec3 com(0.0f); float mSum = 0.0f;
+              for (int i = 0; i < g_bhCount; i++){
+                com += glm::vec3(g_bhs[i].posAndMass) * g_bhs[i].posAndMass.w;
+                mSum += g_bhs[i].posAndMass.w;
+              }
+              com /= std::max(mSum, 1e-3f);
+              glm::vec3 r = pos - com;
+              float rl = glm::length(r);
+              if (rl > 0.5f){
+                glm::vec3 t = glm::normalize(glm::cross(glm::vec3(0.0f, 1.0f, 0.0f), r));
+                vel = t * std::sqrt(p_bhNBodyG * mSum / rl);
+              }
+            }
+            int idx = addBlackHole(pos, 2.5f, 1.0f, glm::vec3(1.0f, 0.55f, 0.15f), 1.0f, vel);
             if (idx >= 0){ g_dragBH = idx; g_selBH = idx; }
           }
         }
@@ -583,6 +664,7 @@ int main(){
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioMid"), ab.mid);
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioHigh"), ab.high);
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioReact"), aReact);
+      stepBlackHoles((float)delta);
       uploadBlackHoles();
       glp_glUniform1i(glp_glGetUniformLocation(g_compProg, "uBHCount"), g_bhCount);
       glp_glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_bhUbo);
@@ -811,6 +893,12 @@ int main(){
         if (ImGui::Button("Тройной треугольник")) presetTriangle();
         ImGui::SameLine();
         if (ImGui::Button("Очистить все дыры")) clearBlackHoles();
+        ImGui::Checkbox("Динамические орбиты (N-Body)", &p_bhNBody);
+        if (p_bhNBody){
+          ImGui::SliderFloat("Гравитация между дырами (N-Body G)", &p_bhNBodyG, 0.0f, 300.0f, "%.1f");
+          ImGui::SliderFloat("Мягкость столкновений (Softening)", &p_bhSoftening, 0.1f, 10.0f, "%.2f");
+        }
+        ImGui::Checkbox("Авто-орбита при спавне", &p_bhAutoOrbit);
         if (g_bhCount > 0){
           ImGui::Separator();
           for (int i = 0; i < g_bhCount; i++){
@@ -831,6 +919,8 @@ int main(){
               bh.colorAndFlags.w = (type == 0) ? 1.0f : (type == 1 ? -1.0f : 0.0f);
             ImGui::SliderFloat("Закручивание (Vortex spin)", &g_bhSpin[g_selBH], -3.0f, 3.0f);
             ImGui::ColorEdit3("Цвет аккреционного диска", &bh.colorAndFlags[0]);
+            ImGui::Checkbox("Закрепить позицию (Pin)", &bh.pinned);
+            if (ImGui::Button("Обнулить скорость")) bh.vel = glm::vec3(0.0f);
             if (ImGui::Button("Удалить")) removeBlackHole(g_selBH);
           }
         }
