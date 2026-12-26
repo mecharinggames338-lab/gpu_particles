@@ -17,11 +17,13 @@ int   g_ringPos = 0;          // write cursor
 float g_smooth[3] = {0.0f, 0.0f, 0.0f};
 
 ma_context g_ctx;
-ma_device  g_loopDev = {};       // system audio capture
+ma_device  g_loopDev = {};       // system audio capture (loopback)
+ma_device  g_micDev  = {};       // microphone capture
 ma_device  g_fileDev = {};       // file playback
 ma_decoder g_dec = {};
 bool       g_decOk = false;
 bool       g_loopOn = false;
+bool       g_micOn = false;
 bool       g_fileOn = false;
 bool       g_filePaused = false;
 unsigned   g_sampleRate = 44100;
@@ -40,6 +42,11 @@ void loopCallback(ma_device* d, void* out, const void* in, ma_uint32 frames){
   (void)out;
   // while a file is playing, its own playback callback already feeds the ring
   if (in && !g_fileOn) pushSamples((const float*)in, (int)frames, (int)d->capture.channels);
+}
+
+void micCallback(ma_device* d, void* out, const void* in, ma_uint32 frames){
+  (void)out; // capture device has no output: nothing is played back, no feedback
+  if (in) pushSamples((const float*)in, (int)frames, (int)d->capture.channels);
 }
 
 void fileCallback(ma_device* d, void* out, const void* in, ma_uint32 frames){
@@ -97,6 +104,7 @@ bool init(){
 
 void shutdown(){
   stopFile();
+  stopMic();
   stopLoopback();
   ma_context_uninit(&g_ctx);
 }
@@ -125,6 +133,42 @@ void stopLoopback(){
   ma_device_uninit(&g_loopDev);
   g_loopOn = false;
 }
+
+bool startMic(){
+  if (g_micOn) return true;
+  // fallback chain: 48 kHz or native rate, stereo (downmixed) or mono
+  const ma_uint32 rates[] = { 48000, 0 };
+  const ma_uint32 chans[] = { 2, 1 };
+  for (ma_uint32 r : rates){
+    for (ma_uint32 c : chans){
+      ma_device_config cfg = ma_device_config_init(ma_device_type_capture);
+      cfg.capture.format = ma_format_f32;
+      cfg.capture.channels = c;
+      cfg.sampleRate = r;
+      cfg.dataCallback = micCallback;
+      const ma_result res = ma_device_init(&g_ctx, &cfg, &g_micDev);
+      if (res == MA_SUCCESS){
+        g_sampleRate = g_micDev.sampleRate;
+        ma_device_start(&g_micDev);
+        g_micOn = true;
+        printf("[audio] microphone started (%u Hz, %u ch)\n", g_sampleRate, c);
+        return true;
+      }
+      fprintf(stderr, "[audio] mic init failed (rate=%u ch=%u): %s\n",
+              r, c, ma_result_description(res));
+    }
+  }
+  fprintf(stderr, "[audio] microphone unavailable or busy - audio reactive off\n");
+  return false;
+}
+
+void stopMic(){
+  if (!g_micOn) return;
+  ma_device_uninit(&g_micDev);
+  g_micOn = false;
+}
+
+bool micActive(){ return g_micOn; }
 
 bool startFile(const std::string& path){
   stopFile();
@@ -171,7 +215,7 @@ std::string currentTrack(){ return g_track; }
 
 Bands update(float gain){
   Bands b{};
-  if (!g_loopOn && !g_fileOn) return b;
+  if (!g_loopOn && !g_micOn && !g_fileOn) return b;
 
   // Hann window over the last 1024 samples, then FFT
   static float re[FFT_N], im[FFT_N];

@@ -19,6 +19,11 @@ void shutdown();
 bool startLoopback();
 void stopLoopback();
 
+// microphone capture (input only, never routed to speakers - no feedback)
+bool startMic();
+void stopMic();
+bool micActive();
+
 // play a file through the speakers; the playback stream is analyzed directly
 bool startFile(const std::string& path);
 void stopFile();

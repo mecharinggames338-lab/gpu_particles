@@ -144,7 +144,7 @@ static float p_bloomThreshold = 1.0f;
 static float p_exposure = 1.0f;
 // audio reactive params
 static bool  p_audioReactive = true;
-static int   p_audioSource = 0;   // 0 = system loopback, 1 = file (drag & drop)
+static int   p_audioSource = 0;   // 0 = system loopback, 1 = microphone, 2 = file (drag & drop)
 static float p_audioGain = 1.0f;
 
 // orbit camera
@@ -342,7 +342,7 @@ int main(){
       if (dot != std::string::npos) ext = p.substr(dot);
       std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
       if (ext == ".mp3" || ext == ".wav" || ext == ".flac"){
-        p_audioSource = 1;
+        p_audioSource = 2;
         p_audioReactive = true;
         audio::startFile(p);
         break;
@@ -424,9 +424,10 @@ int main(){
     static int prevSource = -1; static bool prevReactive = false;
     if (p_audioReactive != prevReactive || p_audioSource != prevSource){
       prevReactive = p_audioReactive; prevSource = p_audioSource;
-      if (!p_audioReactive){ audio::stopLoopback(); audio::stopFile(); }
-      else if (p_audioSource == 0){ audio::stopFile(); audio::startLoopback(); }
-      else { audio::stopLoopback(); }
+      if (!p_audioReactive){ audio::stopLoopback(); audio::stopMic(); audio::stopFile(); }
+      else if (p_audioSource == 0){ audio::stopMic(); audio::stopFile(); audio::startLoopback(); }
+      else if (p_audioSource == 1){ audio::stopLoopback(); audio::stopFile(); audio::startMic(); }
+      else { audio::stopLoopback(); audio::stopMic(); }
     }
     audio::Bands ab{};
     if (p_audioReactive) ab = audio::update(p_audioGain);
@@ -607,9 +608,12 @@ int main(){
       }
       if (ImGui::CollapsingHeader("Аудио / Audio Reactive", ImGuiTreeNodeFlags_DefaultOpen)){
         ImGui::Checkbox("Включить реакцию на звук", &p_audioReactive);
-        const char* srcs[] = { "Системный звук (Loopback)", "Файл (Drag & Drop)" };
+        const char* srcs[] = { "Системный звук (Loopback)", "Микрофон (Capture)", "Файл (Drag & Drop)" };
         ImGui::Combo("Источник", &p_audioSource, srcs, IM_ARRAYSIZE(srcs));
         if (p_audioSource == 1){
+          ImGui::TextDisabled("Вход с микрофона, без вывода на динамики");
+        }
+        if (p_audioSource == 2){
           if (audio::fileActive()){
             ImGui::Text("Трек: %s", audio::currentTrack().c_str());
             if (ImGui::Button(audio::filePaused() ? "Продолжить" : "Пауза")) audio::pauseFile(!audio::filePaused());
