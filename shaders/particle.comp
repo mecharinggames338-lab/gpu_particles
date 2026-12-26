@@ -22,6 +22,12 @@ uniform float uAudioMid;
 uniform float uAudioHigh;
 uniform float uAudioReact;
 
+// black holes: up to 16 stationary gravity centers.
+// colorAndFlags: xyz = accretion disk color, w = flags (+1 attract / -1 repel / 0 off)
+struct BlackHole { vec4 posAndMass; vec4 colorAndFlags; };
+layout(std140) uniform BlackHoles { BlackHole uBH[16]; float uBHSpin[16]; } uBHBlock;
+uniform int   uBHCount;
+
 float hash13(vec3 p){
   p = fract(p * 0.3183099 + 0.1);
   p *= 17.0;
@@ -89,6 +95,26 @@ void main(){
       vec3 dir = (uMouseMode == 1) ? -normalize(d + vec3(1e-5)) : normalize(d + vec3(1e-5));
       vel += dir * uMouseForce * fall * uDelta;
     }
+  }
+
+  // black holes: gravity + tangential swirl (accretion vortices, figure-eights)
+  const float BH_SOFT = 0.25;   // softening: no infinite acceleration at the center
+  const float BH_G = 400.0;
+  for (int i = 0; i < uBHCount; i++){
+    vec4 pm = uBHBlock.uBH[i].posAndMass;
+    float flags = uBHBlock.uBH[i].colorAndFlags.w;
+    if (flags == 0.0) continue;
+    vec3 d = pm.xyz - pos;
+    float dist2 = dot(d, d) + BH_SOFT;
+    float dist = sqrt(dist2);
+    // bass makes the effective mass pulse
+    float mass = pm.w * (1.0 + react * uAudioBass * 1.5);
+    float f = BH_G * mass / dist2;
+    vel += (d / dist) * f * flags * uDelta;
+    // light tangential swirl around the Y axis through the hole
+    vec3 tang = cross(d, vec3(0.0, 1.0, 0.0));
+    float tl = length(tang);
+    if (tl > 1e-4) vel += (tang / tl) * (uBHBlock.uBHSpin[i] * f * 0.35 * flags) * uDelta;
   }
 
   // damping (friction)

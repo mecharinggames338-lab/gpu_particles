@@ -17,6 +17,14 @@
 #include <cmath>
 #include <algorithm>
 
+// gl45.h is a hand-rolled loader subset: a couple of enums we need are missing there
+#ifndef GL_UNIFORM_BUFFER
+#define GL_UNIFORM_BUFFER 0x8A11
+#endif
+#ifndef GL_ONE_MINUS_SRC_ALPHA
+#define GL_ONE_MINUS_SRC_ALPHA 0x0303
+#endif
+
 static std::string readFile(const std::string& p){
   std::ifstream f(p, std::ios::binary);
   std::stringstream ss; ss << f.rdbuf(); return ss.str();
@@ -127,6 +135,66 @@ static GLuint g_bloomTex[2] = {0, 0}, g_bloomFbo[2] = {0, 0};
 static int g_rtW = -1, g_rtH = -1;
 static int g_trailIdx = 0;
 static std::vector<Particle> g_cpu;
+
+// ---- black holes: up to 16 stationary gravity centers ----
+struct BlackHole {
+  glm::vec4 posAndMass;     // xyz = position, w = mass
+  glm::vec4 colorAndFlags;  // xyz = disk color, w = flags (+1 attract / -1 repel / 0 off)
+};
+static BlackHole g_bhs[16];
+static float     g_bhSpin[16];
+static int       g_bhCount = 0;
+static int       g_selBH = -1;    // selected in the UI list
+static int       g_hoverBH = -1;  // hovered by the mouse in 3D
+static int       g_dragBH = -1;   // being dragged
+static int       g_mouseMode = 1; // 1 = normal cursor, 2 = place / move holes
+static GLuint    g_bhUbo = 0, g_bhProg = 0;
+static float     g_bhStaging[16 * 8 + 16];  // 16 holes * (posAndMass + colorAndFlags) + spin
+
+static int addBlackHole(const glm::vec3& pos, float mass = 2.5f, float spin = 1.0f,
+                        const glm::vec3& col = glm::vec3(1.0f, 0.55f, 0.15f), float flags = 1.0f){
+  if (g_bhCount >= 16) return -1;
+  BlackHole& bh = g_bhs[g_bhCount];
+  bh.posAndMass = glm::vec4(pos, mass);
+  bh.colorAndFlags = glm::vec4(col, flags);
+  g_bhSpin[g_bhCount] = spin;
+  return g_bhCount++;
+}
+static void removeBlackHole(int i){
+  if (i < 0 || i >= g_bhCount) return;
+  g_bhs[i] = g_bhs[g_bhCount - 1];
+  g_bhSpin[i] = g_bhSpin[g_bhCount - 1];
+  g_bhCount--;
+  if (g_selBH >= g_bhCount) g_selBH = -1;
+  if (g_dragBH == i) g_dragBH = -1;
+  if (g_hoverBH == i) g_hoverBH = -1;
+}
+static void clearBlackHoles(){ g_bhCount = 0; g_selBH = -1; g_dragBH = -1; g_hoverBH = -1; }
+static void presetBinary(){
+  clearBlackHoles();
+  addBlackHole(glm::vec3(-7.0f, 0.0f, 0.0f), 3.0f,  1.0f, glm::vec3(1.00f, 0.55f, 0.15f),  1.0f);
+  addBlackHole(glm::vec3( 7.0f, 0.0f, 0.0f), 3.0f, -1.0f, glm::vec3(0.35f, 0.75f, 1.00f),  1.0f);
+}
+static void presetTriangle(){
+  clearBlackHoles();
+  for (int i = 0; i < 3; i++){
+    float a = 1.5707963f + i * 2.0943951f;
+    addBlackHole(glm::vec3(std::cos(a) * 8.0f, 0.0f, std::sin(a) * 8.0f), 2.5f, 1.0f,
+                 glm::vec3(1.0f, 0.5f, 0.2f), 1.0f);
+  }
+}
+static void uploadBlackHoles(){
+  if (!g_bhUbo) return;
+  for (int i = 0; i < 16; i++){
+    float* s = &g_bhStaging[i * 8];
+    const BlackHole& bh = g_bhs[i];
+    s[0] = bh.posAndMass.x; s[1] = bh.posAndMass.y; s[2] = bh.posAndMass.z; s[3] = bh.posAndMass.w;
+    s[4] = bh.colorAndFlags.x; s[5] = bh.colorAndFlags.y; s[6] = bh.colorAndFlags.z; s[7] = bh.colorAndFlags.w;
+    g_bhStaging[128 + i] = g_bhSpin[i];
+  }
+  glp_glBindBuffer(GL_UNIFORM_BUFFER, g_bhUbo);
+  glp_glBufferData(GL_UNIFORM_BUFFER, sizeof(g_bhStaging), g_bhStaging, GL_DYNAMIC_COPY);
+}
 
 // tunable params
 static float p_gravity = 1500.0f;
@@ -256,6 +324,12 @@ int main(){
   g_blurProg      = linkFS("shaders/blur.frag");      checkLink(g_blurProg, "blur");
   g_compositeProg = linkFS("shaders/composite.frag"); checkLink(g_compositeProg, "composite");
 
+  // black hole billboards: UBO + program (quad corners come from gl_VertexID)
+  glp_glGenBuffers(1, &g_bhUbo);
+  g_bhProg = linkProgram(compileShader(GL_VERTEX_SHADER, readFile("shaders/bh.vert")),
+                         compileShader(GL_FRAGMENT_SHADER, readFile("shaders/bh.frag")));
+  checkLink(g_bhProg, "blackhole");
+
   // SSBO + VAO
   glp_glGenBuffers(1, &g_ssbo);
   glp_glGenVertexArrays(1, &g_vao);
@@ -381,15 +455,63 @@ int main(){
     int mouseMode = 0;
     double mx, my; glfwGetCursorPos(win, &mx, &my);
     bool overImGui = io.WantCaptureMouse;
+    bool lmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    bool rmb = glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    bool shift = glfwGetKey(win, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+                 glfwGetKey(win, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+    static bool m2LmbPrev = false, m2RmbPrev = false;
     if (!overImGui){
       glm::mat4 invVP = glm::inverse(proj * view);
       glm::vec2 ndc((float)mx / fbW * 2 - 1, 1 - (float)my / fbH * 2);
       glm::vec4 n = invVP * glm::vec4(ndc, -1, 1); n /= n.w;
       glm::vec4 f = invVP * glm::vec4(ndc, 1, 1); f /= f.w;
       rayOrigin = glm::vec3(n); rayDir = glm::normalize(glm::vec3(f) - glm::vec3(n));
-      if (glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) mouseMode = 1;
-      else if (glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) mouseMode = 2;
+      // hover highlight under the cursor (any mode)
+      g_hoverBH = -1;
+      {
+        glm::mat4 VP = proj * view;
+        float mxf = (float)mx, myf = (float)my;
+        float bestD2 = 900.0f;  // ~30 px pick radius
+        for (int i = 0; i < g_bhCount; i++){
+          const BlackHole& bh = g_bhs[i];
+          glm::vec4 cp = VP * glm::vec4(bh.posAndMass.x, bh.posAndMass.y, bh.posAndMass.z, 1.0f);
+          if (cp.w <= 0.0f) continue;
+          glm::vec2 s((cp.x / cp.w * 0.5f + 0.5f) * (float)fbW,
+                      (1.0f - (cp.y / cp.w * 0.5f + 0.5f)) * (float)fbH);
+          float d2 = (s.x - mxf) * (s.x - mxf) + (s.y - myf) * (s.y - myf);
+          if (d2 < bestD2){ bestD2 = d2; g_hoverBH = i; }
+        }
+      }
+      if (g_mouseMode == 1){
+        if (lmb) mouseMode = 1;
+        else if (rmb) mouseMode = 2;
+      } else {
+        // mode 2: place / drag / delete black holes; cursor particle forces off
+        mouseMode = 0;
+        if (lmb && !m2LmbPrev){
+          if (g_hoverBH >= 0) g_dragBH = g_hoverBH;
+          else if (g_bhCount < 16){
+            int idx = addBlackHole(rayOrigin + rayDir * camDist);
+            if (idx >= 0){ g_dragBH = idx; g_selBH = idx; }
+          }
+        }
+        if (!lmb) g_dragBH = -1;
+        if (lmb && g_dragBH >= 0 && g_dragBH < g_bhCount){
+          // drag in the camera-parallel plane through the hole position
+          glm::vec3 nrm = glm::normalize(-rayOrigin);  // camera forward (orbit target = origin)
+          float denom = glm::dot(rayDir, nrm);
+          if (std::fabs(denom) > 1e-4f){
+            glm::vec3 hp = glm::vec3(g_bhs[g_dragBH].posAndMass);
+            float tt = glm::dot(hp - rayOrigin, nrm) / denom;
+            if (tt > 0.0f)
+              g_bhs[g_dragBH].posAndMass =
+                glm::vec4(rayOrigin + rayDir * tt, g_bhs[g_dragBH].posAndMass.w);
+          }
+        }
+        if (rmb && !m2RmbPrev && shift && g_hoverBH >= 0) removeBlackHole(g_hoverBH);
+      }
     }
+    m2LmbPrev = lmb; m2RmbPrev = rmb;
 
     // camera rotate: middle mouse or Alt+LMB
     bool rotate = (glfwGetMouseButton(win, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS) ||
@@ -419,6 +541,14 @@ int main(){
     bool cNow = glfwGetKey(win, GLFW_KEY_C) == GLFW_PRESS;
     if (cNow && !cPrev) clearTrails();
     cPrev = cNow;
+    // hotkeys 1 / 2: mouse mode (normal cursor / black holes)
+    static bool k1Prev = false, k2Prev = false;
+    bool k1 = glfwGetKey(win, GLFW_KEY_1) == GLFW_PRESS;
+    if (k1 && !k1Prev && !io.WantCaptureKeyboard) g_mouseMode = 1;
+    k1Prev = k1;
+    bool k2 = glfwGetKey(win, GLFW_KEY_2) == GLFW_PRESS;
+    if (k2 && !k2Prev && !io.WantCaptureKeyboard) g_mouseMode = 2;
+    k2Prev = k2;
 
     // ---- audio reactive: source management + band analysis ----
     static int prevSource = -1; static bool prevReactive = false;
@@ -453,6 +583,9 @@ int main(){
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioMid"), ab.mid);
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioHigh"), ab.high);
       glp_glUniform1f(glp_glGetUniformLocation(g_compProg, "uAudioReact"), aReact);
+      uploadBlackHoles();
+      glp_glUniform1i(glp_glGetUniformLocation(g_compProg, "uBHCount"), g_bhCount);
+      glp_glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_bhUbo);
       glp_glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, g_ssbo);
       glp_glDispatchCompute((GLuint)((g_count + 255) / 256), 1, 1);
       glp_glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT);
@@ -486,6 +619,37 @@ int main(){
     glp_glBindVertexArray(g_vao);
     glp_glDrawArrays(GL_POINTS, 0, g_count);
     if (frameNo <= 2) dumpGLErrors("draw");
+
+    // ---- black hole billboards: dark horizon + glowing accretion disk (HDR, feeds bloom) ----
+    if (g_bhCount > 0){
+      glp_glEnable(GL_BLEND);
+      glp_glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+      glp_glUseProgram(g_bhProg);
+      auto uloc = [&](const char* n){ return glp_glGetUniformLocation(g_bhProg, n); };
+      glm::vec3 camRight(view[0][0], view[1][0], view[2][0]);
+      glm::vec3 camUp   (view[0][1], view[1][1], view[2][1]);
+      glp_glUniformMatrix4fv(uloc("uView"), 1, GL_FALSE, glm::value_ptr(view));
+      glp_glUniformMatrix4fv(uloc("uProj"), 1, GL_FALSE, glm::value_ptr(proj));
+      glp_glUniform3f(uloc("uRight"), camRight.x, camRight.y, camRight.z);
+      glp_glUniform3f(uloc("uUp"), camUp.x, camUp.y, camUp.z);
+      glp_glUniform1f(uloc("uTime"), (float)t);
+      glp_glUniform1f(uloc("uReact"), aReact);
+      glp_glUniform1f(uloc("uBass"), ab.bass);
+      for (int i = 0; i < g_bhCount; i++){
+        const BlackHole& bh = g_bhs[i];
+        if (bh.colorAndFlags.w == 0.0f) continue;  // disabled hole: no visual
+        float size = (2.0f + bh.posAndMass.w * 0.55f) * (1.0f + aReact * ab.bass * 0.35f);
+        glp_glUniform1f(uloc("uSize"), size);
+        glp_glUniform3f(uloc("uCenter"), bh.posAndMass.x, bh.posAndMass.y, bh.posAndMass.z);
+        glp_glUniform3f(uloc("uColor"), bh.colorAndFlags.x, bh.colorAndFlags.y, bh.colorAndFlags.z);
+        glp_glUniform1f(uloc("uSpin"), g_bhSpin[i]);
+        glp_glUniform1f(uloc("uHighlight"), (i == g_selBH || i == g_hoverBH) ? 1.0f : 0.0f);
+        glp_glDrawArrays(GL_TRIANGLES, 0, 6);
+      }
+      // NOTE: keep the (empty) particle VAO bound - drawing with default VAO 0
+      // raises GL_INVALID_OPERATION on this driver.
+      glp_glDisable(GL_BLEND);
+    }
 
     // ---- bloom: extract bright pixels into the half-res buffer ----
     const int hw = std::max(1, fbW / 2), hh = std::max(1, fbH / 2);
@@ -568,6 +732,9 @@ int main(){
         row("H",              "скрыть / показать интерфейс");
         row("C",              "очистить шлейфы");
         row("Drag&Drop",      "перетащите MP3/WAV в окно для воспроизведения");
+        row("1 / 2",          "режим мыши: обычный / чёрные дыры");
+        row("Shift+ЛКМ",      "поставить чёрную дыру (режим 2)");
+        row("Shift+ПКМ",      "удалить чёрную дыру (режим 2)");
         ImGui::EndTable();
       }
       if (paused) ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.2f, 1.0f), "ПАУЗА");
@@ -627,6 +794,46 @@ int main(){
         ImGui::ProgressBar(ab.bass, ImVec2(-1.0f, 0.0f), "Bass");
         ImGui::ProgressBar(ab.mid,  ImVec2(-1.0f, 0.0f), "Mid");
         ImGui::ProgressBar(ab.high, ImVec2(-1.0f, 0.0f), "High");
+      }
+      if (ImGui::CollapsingHeader("Чёрные дыры / Black Holes", ImGuiTreeNodeFlags_DefaultOpen)){
+        if (ImGui::RadioButton("1 — Обычный", g_mouseMode == 1)) g_mouseMode = 1;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("2 — Чёрные дыры", g_mouseMode == 2)) g_mouseMode = 2;
+        ImGui::TextDisabled(g_mouseMode == 1
+          ? "ЛКМ — гравитация курсора, ПКМ — ударная волна"
+          : "Shift+ЛКМ — поставить, ЛКМ по дыре — тащить, Shift+ПКМ — удалить");
+        ImGui::Text("Активных чёрных дыр: %d / 16", g_bhCount);
+        if (ImGui::Button("Добавить в центр")) addBlackHole(glm::vec3(0.0f, 0.0f, 0.0f));
+        ImGui::SameLine();
+        if (ImGui::Button("Удалить все")) clearBlackHoles();
+        if (ImGui::Button("Двойная система")) presetBinary();
+        ImGui::SameLine();
+        if (ImGui::Button("Тройной треугольник")) presetTriangle();
+        ImGui::SameLine();
+        if (ImGui::Button("Очистить все дыры")) clearBlackHoles();
+        if (g_bhCount > 0){
+          ImGui::Separator();
+          for (int i = 0; i < g_bhCount; i++){
+            const BlackHole& bh = g_bhs[i];
+            const char* kind = bh.colorAndFlags.w > 0.5f ? "аттрактор" :
+                               (bh.colorAndFlags.w < -0.5f ? "репульсор" : "выкл");
+            char label[96];
+            snprintf(label, sizeof(label), "Дыра %d — %s, m=%.1f", i + 1, kind, bh.posAndMass.w);
+            if (ImGui::Selectable(label, i == g_selBH)) g_selBH = i;
+          }
+          if (g_selBH >= 0 && g_selBH < g_bhCount){
+            ImGui::Separator();
+            BlackHole& bh = g_bhs[g_selBH];
+            ImGui::SliderFloat("Масса / сила", &bh.posAndMass.w, 0.0f, 10.0f);
+            int type = bh.colorAndFlags.w > 0.5f ? 0 : (bh.colorAndFlags.w < -0.5f ? 1 : 2);
+            const char* types[] = { "Аттрактор (притяжение)", "Репульсор (отталкивание)", "Выключена" };
+            if (ImGui::Combo("Тип", &type, types, IM_ARRAYSIZE(types)))
+              bh.colorAndFlags.w = (type == 0) ? 1.0f : (type == 1 ? -1.0f : 0.0f);
+            ImGui::SliderFloat("Закручивание (Vortex spin)", &g_bhSpin[g_selBH], -3.0f, 3.0f);
+            ImGui::ColorEdit3("Цвет аккреционного диска", &bh.colorAndFlags[0]);
+            if (ImGui::Button("Удалить")) removeBlackHole(g_selBH);
+          }
+        }
       }
       if (ImGui::CollapsingHeader("Пресеты", ImGuiTreeNodeFlags_DefaultOpen)){
         if (ImGui::Button("Галактика"))     applyPreset(0); ImGui::SameLine();
