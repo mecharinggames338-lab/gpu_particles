@@ -1,0 +1,845 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D-симуляция 50 000 частиц — Three.js + WebGL2</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000005; }
+  canvas { display: block; }
+  #info {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    color: rgba(220,230,255,0.85);
+    font-family: "Segoe UI", Roboto, Arial, sans-serif;
+    font-size: 13px; line-height: 1.55;
+    background: rgba(8,10,30,0.5);
+    border: 1px solid rgba(110,150,255,0.28);
+    border-radius: 10px;
+    padding: 10px 14px;
+    pointer-events: none; user-select: none;
+    backdrop-filter: blur(4px);
+  }
+  #info b { color: #9fc0ff; }
+  .lil-gui { --width: 290px; z-index: 20 !important; }
+  #fps {
+    position: fixed; bottom: 12px; left: 12px; z-index: 10;
+    color: rgba(160,255,190,0.9); font-family: monospace; font-size: 12px;
+    background: rgba(8,10,30,0.5); border: 1px solid rgba(110,255,150,0.25);
+    border-radius: 8px; padding: 4px 8px; pointer-events: none; user-select: none;
+  }
+</style>
+</head>
+<body>
+<div id="info">
+  <b>Управление</b><br>
+  ЛКМ (зажать) — гравитационный аттрактор<br>
+  ПКМ или Shift+ЛКМ — ударная волна<br>
+  Средняя кнопка — вращение камеры<br>
+  Колесо — масштаб
+</div>
+<div id="fps"></div>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.19.2/dist/lil-gui.esm.js"
+  }
+}
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import GUI from 'lil-gui';
+
+// ===== Параметры =====
+const TEX_WIDTH = 250;
+const TEX_HEIGHT = 200;
+const PARTICLE_COUNT = TEX_WIDTH * TEX_HEIGHT; // 50 000
+
+const params = {
+  gravity: 90,
+  turbulence: 1.0,
+  damping: 0.0,
+  particleSize: 2.5,
+  bloomStrength: 1.3,
+  centralGravity: 1500,
+  attractorEnabled: true,
+  palette: 0,
+  particleCount: 50000,
+  bloomEnabled: true
+};
+
+// ===== Рендерер =====
+const renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+const gl = renderer.getContext();
+const hasFloatRT = !!gl.getExtension('EXT_color_buffer_float');
+const hasHalfFloatRT = !!gl.getExtension('EXT_color_buffer_half_float');
+const rtType = hasFloatRT ? THREE.FloatType : THREE.HalfFloatType;
+if (!hasFloatRT && !hasHalfFloatRT) {
+  console.warn('EXT_color_buffer_float/half_float недоступны — используется HalfFloatType (может не поддерживаться)');
+}
+
+// ===== Сцена и камера =====
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000005);
+const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 3000);
+camera.position.set(0, 45, 95);
+camera.lookAt(0, 0, 0);
+
+// ===== OrbitControls =====
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.rotateSpeed = 0.6;
+controls.minDistance = 8;
+controls.maxDistance = 600;
+controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.ROTATE, RIGHT: null };
+controls.touches = { ONE: null, TWO: THREE.TOUCH.DOLLY_ROTATE };
+
+function updateControlsButtons() {
+  controls.mouseButtons.LEFT = params.attractorEnabled ? null : THREE.MOUSE.ROTATE;
+}
+updateControlsButtons();
+
+// ===== Мышь =====
+const mouse = {
+  ndc: new THREE.Vector2(0, 0),
+  world: new THREE.Vector3(0, 0, 0),
+  attract: false,
+  shock: false
+};
+const activePointers = new Map();
+const raycaster = new THREE.Raycaster();
+const planeNormal = new THREE.Vector3();
+const plane = new THREE.Plane();
+const planeOrigin = new THREE.Vector3(0, 0, 0);
+const hitPoint = new THREE.Vector3();
+
+function refreshMouseFlags() {
+  mouse.attract = false;
+  mouse.shock = false;
+  for (const action of activePointers.values()) {
+    if (action === 'attract') mouse.attract = true;
+    if (action === 'shock') mouse.shock = true;
+  }
+  if (!params.attractorEnabled) mouse.attract = false;
+}
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  mouse.ndc.x = (e.clientX / window.innerWidth) * 2 - 1;
+  mouse.ndc.y = -(e.clientY / window.innerHeight) * 2 + 1;
+});
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  let action = null;
+  if (e.button === 0) action = e.shiftKey ? 'shock' : 'attract';
+  else if (e.button === 2) action = 'shock';
+  if (action) {
+    activePointers.set(e.pointerId, action);
+    refreshMouseFlags();
+  }
+});
+window.addEventListener('pointerup', (e) => {
+  if (activePointers.delete(e.pointerId)) refreshMouseFlags();
+});
+window.addEventListener('pointercancel', (e) => {
+  if (activePointers.delete(e.pointerId)) refreshMouseFlags();
+});
+window.addEventListener('blur', () => {
+  activePointers.clear();
+  refreshMouseFlags();
+});
+
+function updateMouseWorld() {
+  raycaster.setFromCamera(mouse.ndc, camera);
+  camera.getWorldDirection(planeNormal);
+  plane.setFromNormalAndCoplanarPoint(planeNormal, planeOrigin);
+  if (raycaster.ray.intersectPlane(plane, hitPoint)) {
+    mouse.world.copy(hitPoint);
+  }
+}
+
+// ===== GLSL: хэш-функции =====
+const hashChunk = `
+float hash11(float p) {
+  p = fract(p * 0.1031);
+  p *= p + 33.33;
+  p *= p + p;
+  return fract(p);
+}
+vec3 hash33(vec3 p3) {
+  p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+`;
+
+// ===== GLSL: simplex / curl noise =====
+const noiseChunk = `
+vec3 mod289(vec3 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 mod289(vec4 x) { return x - floor(x * (1.0 / 289.0)) * 289.0; }
+vec4 permute(vec4 x) { return mod289(((x * 34.0) + 1.0) * x); }
+vec4 taylorInvSqrt(vec4 r) { return 1.79284291400159 - 0.85373472095314 * r; }
+float snoise(vec3 v) {
+  const vec2 C = vec2(1.0 / 6.0, 1.0 / 3.0);
+  const vec4 D = vec4(0.0, 0.5, 1.0, 2.0);
+  vec3 i = floor(v + dot(v, C.yyy));
+  vec3 x0 = v - i + dot(i, C.xxx);
+  vec3 g = step(x0.yzx, x0.xyz);
+  vec3 l = 1.0 - g;
+  vec3 i1 = min(g.xyz, l.zxy);
+  vec3 i2 = max(g.xyz, l.zxy);
+  vec3 x1 = x0 - i1 + C.xxx;
+  vec3 x2 = x0 - i2 + C.yyy;
+  vec3 x3 = x0 - D.yyy;
+  i = mod289(i);
+  vec4 p = permute(permute(permute(
+      i.z + vec4(0.0, i1.z, i2.z, 1.0))
+    + i.y + vec4(0.0, i1.y, i2.y, 1.0))
+    + i.x + vec4(0.0, i1.x, i2.x, 1.0));
+  float n_ = 0.142857142857;
+  vec3 ns = n_ * D.wyz - D.xzx;
+  vec4 j = p - 49.0 * floor(p * ns.z * ns.z);
+  vec4 x_ = floor(j * ns.z);
+  vec4 y_ = floor(j - 7.0 * x_);
+  vec4 x = x_ * ns.x + ns.yyyy;
+  vec4 y = y_ * ns.x + ns.yyyy;
+  vec4 h = 1.0 - abs(x) - abs(y);
+  vec4 b0 = vec4(x.xy, y.xy);
+  vec4 b1 = vec4(x.zw, y.zw);
+  vec4 s0 = floor(b0) * 2.0 + 1.0;
+  vec4 s1 = floor(b1) * 2.0 + 1.0;
+  vec4 sh = -step(h, vec4(0.0));
+  vec4 a0 = b0.xzyw + s0.xzyw * sh.xxyy;
+  vec4 a1 = b1.xzyw + s1.xzyw * sh.zzww;
+  vec3 p0 = vec3(a0.xy, h.x);
+  vec3 p1 = vec3(a0.zw, h.y);
+  vec3 p2 = vec3(a1.xy, h.z);
+  vec3 p3 = vec3(a1.zw, h.w);
+  vec4 norm = taylorInvSqrt(vec4(dot(p0, p0), dot(p1, p1), dot(p2, p2), dot(p3, p3)));
+  p0 *= norm.x; p1 *= norm.y; p2 *= norm.z; p3 *= norm.w;
+  vec4 m = max(0.6 - vec4(dot(x0, x0), dot(x1, x1), dot(x2, x2), dot(x3, x3)), 0.0);
+  m = m * m;
+  return 42.0 * dot(m * m, vec4(dot(p0, x0), dot(p1, x1), dot(p2, x2), dot(p3, x3)));
+}
+vec3 potential(vec3 p) {
+  return vec3(
+    snoise(p),
+    snoise(p + vec3(127.1, 311.7, 74.7)),
+    snoise(p + vec3(269.5, 183.3, 246.7))
+  );
+}
+vec3 curlNoise(vec3 p) {
+  const float e = 0.1;
+  vec3 dx = vec3(e, 0.0, 0.0);
+  vec3 dy = vec3(0.0, e, 0.0);
+  vec3 dz = vec3(0.0, 0.0, e);
+  vec3 px0 = potential(p - dx);
+  vec3 px1 = potential(p + dx);
+  vec3 py0 = potential(p - dy);
+  vec3 py1 = potential(p + dy);
+  vec3 pz0 = potential(p - dz);
+  vec3 pz1 = potential(p + dz);
+  float cx = (py1.z - py0.z) - (pz1.y - pz0.y);
+  float cy = (pz1.x - pz0.x) - (px1.z - px0.z);
+  float cz = (px1.y - px0.y) - (py1.x - py0.x);
+  return vec3(cx, cy, cz) / (2.0 * e);
+}
+`;
+
+// ===== GLSL: генераторы форм =====
+const genChunk = `
+vec3 safeNormalize(vec3 v) {
+  float l = length(v);
+  return l > 0.0001 ? v / l : vec3(0.0, 1.0, 0.0);
+}
+vec3 genGalaxyPos(vec3 rnd) {
+  float arms = 3.0;
+  float isCore = step(0.82, rnd.x);
+  float r = 48.0 * pow(rnd.y, 0.6);
+  float armIndex = floor(rnd.z * arms);
+  float armAngle = armIndex * (6.2831853 / arms);
+  float twist = r * 0.16;
+  float scatter = (hash11(rnd.x * 91.7 + rnd.y * 47.3) - 0.5) * (2.6 / (1.0 + r * 0.05));
+  float angle = armAngle + twist + scatter;
+  float diskY = (hash11(rnd.x * 53.7 + rnd.y * 29.3) - 0.5) * 3.2 * exp(-r * 0.05);
+  vec3 disk = vec3(cos(angle) * r, diskY, sin(angle) * r);
+  vec3 dir = safeNormalize(rnd * 2.0 - 1.0);
+  float cr = 7.0 * pow(rnd.y, 1.8);
+  vec3 core = dir * cr;
+  return mix(disk, core, isCore);
+}
+vec3 genGalaxyVel(vec3 pos, vec3 rnd, float G) {
+  vec3 tangent = safeNormalize(cross(vec3(0.0, 1.0, 0.0), pos));
+  float r = length(pos.xz);
+  float vOrb = sqrt(G * r / (r * r + 4.0));
+  return tangent * vOrb + (rnd - 0.5) * 1.5;
+}
+vec3 genSpherePos(vec3 rnd) {
+  float theta = rnd.x * 6.2831853;
+  float phi = acos(2.0 * rnd.y - 1.0);
+  float r = 32.0 * (0.85 + 0.15 * rnd.z);
+  return vec3(sin(phi) * cos(theta), sin(phi) * sin(theta), cos(phi)) * r;
+}
+vec3 genSphereVel(vec3 pos, vec3 rnd) {
+  vec3 tangent = safeNormalize(cross(vec3(0.0, 1.0, 0.0), pos));
+  return tangent * 6.0 + (rnd - 0.5) * 4.0;
+}
+vec3 genCubePos(vec3 rnd) {
+  return (rnd - 0.5) * 56.0;
+}
+vec3 genCubeVel(vec3 pos, vec3 rnd) {
+  return (rnd - 0.5) * 6.0;
+}
+vec3 genExplosionPos(vec3 rnd) {
+  vec3 dir = safeNormalize(rnd * 2.0 - 1.0);
+  return dir * (0.5 + rnd.x * 1.5);
+}
+vec3 genExplosionVel(vec3 pos, vec3 rnd) {
+  vec3 dir = safeNormalize(rnd * 2.0 - 1.0);
+  return dir * (45.0 + rnd.y * 35.0);
+}
+vec3 genTorusPos(vec3 rnd) {
+  float u = rnd.x * 6.2831853;
+  float v = rnd.y * 6.2831853;
+  float R = 34.0;
+  float r = 12.0 * (0.7 + 0.3 * rnd.z);
+  float x = (R + r * cos(v)) * cos(u);
+  float y = r * sin(v);
+  float z = (R + r * cos(v)) * sin(u);
+  return vec3(x, y, z);
+}
+vec3 genTorusVel(vec3 pos, vec3 rnd) {
+  vec3 tangent = safeNormalize(cross(vec3(0.0, 1.0, 0.0), pos));
+  return tangent * 8.0 + (rnd - 0.5) * 3.0;
+}
+vec3 genHelixPos(vec3 rnd) {
+  float strand = step(0.5, rnd.x);
+  float t = rnd.y;
+  float angle = t * 6.2831853 * 4.0 + strand * 3.14159265;
+  float radius = 16.0;
+  float y = (t - 0.5) * 70.0;
+  float jitter = (rnd.z - 0.5) * 3.0;
+  return vec3(cos(angle) * radius + jitter, y, sin(angle) * radius + jitter);
+}
+vec3 genHelixVel(vec3 pos, vec3 rnd) {
+  vec3 tangent = safeNormalize(cross(vec3(0.0, 1.0, 0.0), pos));
+  return tangent * 4.0 + (rnd - 0.5) * 2.0;
+}
+vec3 genNebulaPos(vec3 rnd) {
+  float cluster = floor(rnd.x * 6.0);
+  vec3 c = (hash33(vec3(cluster * 7.31, 1.7, 3.3)) - 0.5) * 70.0;
+  float spread = 8.0 + 10.0 * hash11(cluster * 3.7 + 0.5);
+  vec3 g = (hash33(vec3(rnd.y * 91.7, rnd.z * 47.3, cluster * 13.1)) - 0.5);
+  g += (hash33(vec3(rnd.z * 53.1, rnd.x * 29.7, cluster * 7.9)) - 0.5);
+  return c + g * spread * 0.5;
+}
+vec3 genNebulaVel(vec3 pos, vec3 rnd) {
+  return (rnd - 0.5) * 3.0;
+}
+vec3 genHourglassPos(vec3 rnd) {
+  float t = rnd.x;
+  float y = (t - 0.5) * 70.0;
+  float profile = 0.15 + pow(abs(t - 0.5) * 2.0, 1.5) * 0.85;
+  float radius = 30.0 * profile;
+  float angle = rnd.y * 6.2831853;
+  float r = radius * sqrt(rnd.z);
+  return vec3(cos(angle) * r, y, sin(angle) * r);
+}
+vec3 genHourglassVel(vec3 pos, vec3 rnd) {
+  return vec3((rnd.x - 0.5) * 2.0, -6.0 - rnd.y * 4.0, (rnd.z - 0.5) * 2.0);
+}
+vec3 genPos(float mode, vec3 rnd) {
+  if (mode < 1.5) return genGalaxyPos(rnd);
+  else if (mode < 2.5) return genSpherePos(rnd);
+  else if (mode < 3.5) return genCubePos(rnd);
+  else if (mode < 4.5) return genExplosionPos(rnd);
+  else if (mode < 5.5) return genTorusPos(rnd);
+  else if (mode < 6.5) return genHelixPos(rnd);
+  else if (mode < 7.5) return genNebulaPos(rnd);
+  return genHourglassPos(rnd);
+}
+vec3 genVel(float mode, vec3 pos, vec3 rnd, float G) {
+  if (mode < 1.5) return genGalaxyVel(pos, rnd, G);
+  else if (mode < 2.5) return genSphereVel(pos, rnd);
+  else if (mode < 3.5) return genCubeVel(pos, rnd);
+  else if (mode < 4.5) return genExplosionVel(pos, rnd);
+  else if (mode < 5.5) return genTorusVel(pos, rnd);
+  else if (mode < 6.5) return genHelixVel(pos, rnd);
+  else if (mode < 7.5) return genNebulaVel(pos, rnd);
+  return genHourglassVel(pos, rnd);
+}
+`;
+
+// ===== GLSL: вершинный шейдер полноэкранного квада =====
+const simVertexShader = `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = vec4(position.xy, 0.0, 1.0);
+}
+`;
+
+// ===== GLSL: обновление позиции =====
+const posFragmentShader = `
+uniform sampler2D uPosTex;
+uniform sampler2D uVelTex;
+uniform float uDelta;
+uniform float uReset;
+uniform float uSeed;
+varying vec2 vUv;
+${hashChunk}
+${genChunk}
+void main() {
+  if (uReset > 0.5) {
+    vec3 rnd = hash33(vec3(vUv * 913.0, uSeed));
+    vec3 p = genPos(uReset, rnd);
+    gl_FragColor = vec4(p, 1.0);
+    return;
+  }
+  vec4 posData = texture2D(uPosTex, vUv);
+  vec4 velData = texture2D(uVelTex, vUv);
+  vec3 pos = posData.xyz + velData.xyz * uDelta;
+  gl_FragColor = vec4(pos, posData.w);
+}
+`;
+
+// ===== GLSL: обновление скорости =====
+const velFragmentShader = `
+uniform sampler2D uPosTex;
+uniform sampler2D uVelTex;
+uniform float uDelta;
+uniform float uTime;
+uniform float uReset;
+uniform float uSeed;
+uniform vec3 uAttractPos;
+uniform float uAttractActive;
+uniform float uAttractStrength;
+uniform vec3 uCameraForward;
+uniform vec3 uShockPos;
+uniform float uShockActive;
+uniform float uShockStrength;
+uniform float uTurbulence;
+uniform float uDamping;
+uniform float uMaxSpeed;
+uniform float uNoiseScale;
+uniform float uCentralGravity;
+varying vec2 vUv;
+${hashChunk}
+${noiseChunk}
+${genChunk}
+void main() {
+  if (uReset > 0.5) {
+    vec3 rnd = hash33(vec3(vUv * 913.0, uSeed));
+    vec3 p = genPos(uReset, rnd);
+    vec3 v = genVel(uReset, p, rnd, uCentralGravity);
+    gl_FragColor = vec4(v, 0.0);
+    return;
+  }
+  vec3 pos = texture2D(uPosTex, vUv).xyz;
+  vec3 vel = texture2D(uVelTex, vUv).xyz;
+  vec3 force = vec3(0.0);
+
+  float dc = length(pos);
+  if (dc > 0.001) {
+    force += (-pos / dc) * (uCentralGravity / (dc * dc + 4.0));
+  }
+
+  if (uAttractActive > 0.5) {
+    vec3 toA = uAttractPos - pos;
+    float d = length(toA);
+    vec3 dir = d > 0.001 ? toA / d : vec3(0.0);
+    float falloff = uAttractStrength / (d * d * 0.03 + 1.0);
+    force += dir * falloff;
+    vec3 swirl = cross(dir, uCameraForward);
+    float sl = length(swirl);
+    swirl = sl > 0.001 ? swirl / sl : vec3(0.0);
+    force += swirl * falloff * 0.7;
+  }
+
+  if (uShockActive > 0.5) {
+    vec3 toP = pos - uShockPos;
+    float d = length(toP);
+    vec3 dir = d > 0.001 ? toP / d : vec3(0.0, 1.0, 0.0);
+    float falloff = uShockStrength / (d * d * 0.01 + 1.0);
+    float pulse = 0.7 + 0.3 * sin(uTime * 22.0);
+    force += dir * falloff * pulse;
+  }
+
+  if (uTurbulence > 0.001) {
+    vec3 noisePos = pos * uNoiseScale + vec3(uTime * 0.15, uTime * 0.12, uTime * 0.1);
+    force += curlNoise(noisePos) * uTurbulence;
+  }
+
+  vel += force * uDelta;
+  vel *= exp(-uDamping * uDelta);
+  float sp = length(vel);
+  if (sp > uMaxSpeed) {
+    vel = vel / sp * uMaxSpeed;
+  }
+  gl_FragColor = vec4(vel, sp);
+}
+`;
+
+// ===== Ping-pong буферы (WebGL2 FBO) =====
+function createRT(w, h) {
+  return new THREE.WebGLRenderTarget(w, h, {
+    minFilter: THREE.NearestFilter,
+    magFilter: THREE.NearestFilter,
+    format: THREE.RGBAFormat,
+    type: rtType,
+    depthBuffer: false,
+    stencilBuffer: false
+  });
+}
+let texW = TEX_WIDTH;
+let texH = TEX_HEIGHT;
+let posRT = [createRT(texW, texH), createRT(texW, texH)];
+let velRT = [createRT(texW, texH), createRT(texW, texH)];
+let readIdx = 0;
+let writeIdx = 1;
+
+// ===== Материалы симуляции =====
+const posMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    uPosTex: { value: null },
+    uVelTex: { value: null },
+    uDelta: { value: 0 },
+    uReset: { value: 0 },
+    uSeed: { value: 0 }
+  },
+  vertexShader: simVertexShader,
+  fragmentShader: posFragmentShader,
+  depthTest: false,
+  depthWrite: false
+});
+
+const velMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    uPosTex: { value: null },
+    uVelTex: { value: null },
+    uDelta: { value: 0 },
+    uTime: { value: 0 },
+    uReset: { value: 0 },
+    uSeed: { value: 0 },
+    uAttractPos: { value: new THREE.Vector3() },
+    uAttractActive: { value: 0 },
+    uAttractStrength: { value: params.gravity },
+    uCameraForward: { value: new THREE.Vector3(0, 0, -1) },
+    uShockPos: { value: new THREE.Vector3() },
+    uShockActive: { value: 0 },
+    uShockStrength: { value: 420 },
+    uTurbulence: { value: params.turbulence },
+    uDamping: { value: params.damping },
+    uMaxSpeed: { value: 140 },
+    uNoiseScale: { value: 0.06 },
+    uCentralGravity: { value: params.centralGravity }
+  },
+  vertexShader: simVertexShader,
+  fragmentShader: velFragmentShader,
+  depthTest: false,
+  depthWrite: false
+});
+
+const simScene = new THREE.Scene();
+const simCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const simQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), posMaterial);
+simScene.add(simQuad);
+
+let resetMode = 1; // стартовая форма — галактика
+let seedCounter = 0;
+
+function triggerReset(mode) {
+  resetMode = mode;
+  seedCounter = (seedCounter + 1) % 100000;
+}
+
+function stepSimulation(delta, time) {
+  updateMouseWorld();
+
+  posMaterial.uniforms.uDelta.value = delta;
+  velMaterial.uniforms.uDelta.value = delta;
+  velMaterial.uniforms.uTime.value = time;
+  posMaterial.uniforms.uSeed.value = seedCounter;
+  velMaterial.uniforms.uSeed.value = seedCounter;
+
+  velMaterial.uniforms.uAttractPos.value.copy(mouse.world);
+  velMaterial.uniforms.uShockPos.value.copy(mouse.world);
+  velMaterial.uniforms.uAttractActive.value = mouse.attract ? 1 : 0;
+  velMaterial.uniforms.uShockActive.value = mouse.shock ? 1 : 0;
+  camera.getWorldDirection(velMaterial.uniforms.uCameraForward.value);
+
+  velMaterial.uniforms.uAttractStrength.value = params.gravity;
+  velMaterial.uniforms.uTurbulence.value = params.turbulence;
+  velMaterial.uniforms.uDamping.value = params.damping;
+  velMaterial.uniforms.uCentralGravity.value = params.centralGravity;
+
+  const resetting = resetMode > 0;
+  posMaterial.uniforms.uReset.value = resetting ? resetMode : 0;
+  velMaterial.uniforms.uReset.value = resetting ? resetMode : 0;
+
+  // проход позиции: читаем old-буферы, пишем в write
+  posMaterial.uniforms.uPosTex.value = posRT[readIdx].texture;
+  posMaterial.uniforms.uVelTex.value = velRT[readIdx].texture;
+  simQuad.material = posMaterial;
+  renderer.setRenderTarget(posRT[writeIdx]);
+  renderer.render(simScene, simCamera);
+
+  // проход скорости: читаем новую позицию и old-скорость, пишем в write
+  velMaterial.uniforms.uPosTex.value = posRT[writeIdx].texture;
+  velMaterial.uniforms.uVelTex.value = velRT[readIdx].texture;
+  simQuad.material = velMaterial;
+  renderer.setRenderTarget(velRT[writeIdx]);
+  renderer.render(simScene, simCamera);
+
+  renderer.setRenderTarget(null);
+
+  // переключение буферов
+  const tmp = readIdx;
+  readIdx = writeIdx;
+  writeIdx = tmp;
+
+  if (resetting) {
+    resetMode = 0;
+    posMaterial.uniforms.uReset.value = 0;
+    velMaterial.uniforms.uReset.value = 0;
+  }
+}
+
+// ===== Отрисовка частиц =====
+const pointsVertexShader = `
+uniform sampler2D uPosTex;
+uniform sampler2D uVelTex;
+uniform float uSize;
+uniform float uPixelRatio;
+uniform float uPalette;
+attribute vec2 reference;
+varying vec3 vColor;
+vec3 paletteColor(float t, float p) {
+  vec3 col;
+  if (p < 0.5) {
+    vec3 c1 = vec3(0.10, 0.02, 0.28);
+    vec3 c2 = vec3(0.08, 0.22, 0.90);
+    vec3 c3 = vec3(0.15, 0.80, 1.00);
+    vec3 c4 = vec3(1.00, 0.72, 0.20);
+    vec3 c5 = vec3(1.00, 1.00, 1.00);
+    col = c1;
+    col = mix(col, c2, smoothstep(0.00, 0.22, t));
+    col = mix(col, c3, smoothstep(0.18, 0.48, t));
+    col = mix(col, c4, smoothstep(0.45, 0.74, t));
+    col = mix(col, c5, smoothstep(0.70, 1.00, t));
+  } else if (p < 1.5) {
+    vec3 c1 = vec3(0.05, 0.00, 0.02);
+    vec3 c2 = vec3(0.55, 0.05, 0.10);
+    vec3 c3 = vec3(0.95, 0.35, 0.05);
+    vec3 c4 = vec3(1.00, 0.80, 0.10);
+    vec3 c5 = vec3(1.00, 1.00, 0.90);
+    col = c1;
+    col = mix(col, c2, smoothstep(0.00, 0.25, t));
+    col = mix(col, c3, smoothstep(0.20, 0.50, t));
+    col = mix(col, c4, smoothstep(0.48, 0.76, t));
+    col = mix(col, c5, smoothstep(0.74, 1.00, t));
+  } else if (p < 2.5) {
+    vec3 c1 = vec3(0.00, 0.06, 0.05);
+    vec3 c2 = vec3(0.02, 0.40, 0.25);
+    vec3 c3 = vec3(0.10, 0.80, 0.45);
+    vec3 c4 = vec3(0.60, 1.00, 0.30);
+    vec3 c5 = vec3(0.95, 1.00, 0.95);
+    col = c1;
+    col = mix(col, c2, smoothstep(0.00, 0.25, t));
+    col = mix(col, c3, smoothstep(0.20, 0.50, t));
+    col = mix(col, c4, smoothstep(0.48, 0.76, t));
+    col = mix(col, c5, smoothstep(0.74, 1.00, t));
+  } else {
+    vec3 a = vec3(0.5);
+    vec3 b = vec3(0.5);
+    vec3 c = vec3(1.0);
+    vec3 d = vec3(0.00, 0.33, 0.67);
+    col = a + b * cos(6.2831853 * (c * t + d));
+  }
+  return col;
+}
+void main() {
+  vec4 posData = texture2D(uPosTex, reference);
+  vec4 velData = texture2D(uVelTex, reference);
+  vec3 pos = posData.xyz;
+  float speed = length(velData.xyz);
+  vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+  gl_Position = projectionMatrix * mvPosition;
+  float dist = max(-mvPosition.z, 0.1);
+  gl_PointSize = uSize * uPixelRatio * (220.0 / dist);
+  gl_PointSize = clamp(gl_PointSize, 1.0, 40.0);
+  float t = clamp(speed / 55.0, 0.0, 1.0);
+  vColor = paletteColor(t, uPalette);
+}
+`;
+
+const pointsFragmentShader = `
+varying vec3 vColor;
+void main() {
+  vec2 c = gl_PointCoord * 2.0 - 1.0;
+  float r = length(c);
+  if (r > 1.0) discard;
+  float alpha = smoothstep(1.0, 0.0, r);
+  alpha = pow(alpha, 1.6);
+  gl_FragColor = vec4(vColor, alpha);
+}
+`;
+
+const pointsMaterial = new THREE.ShaderMaterial({
+  uniforms: {
+    uPosTex: { value: null },
+    uVelTex: { value: null },
+    uSize: { value: params.particleSize },
+    uPixelRatio: { value: renderer.getPixelRatio() },
+    uPalette: { value: params.palette }
+  },
+  vertexShader: pointsVertexShader,
+  fragmentShader: pointsFragmentShader,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  depthTest: false,
+  transparent: true
+});
+
+function buildGeometry(count, w, h) {
+  const g = new THREE.BufferGeometry();
+  const positionArray = new Float32Array(count * 3);
+  const referenceArray = new Float32Array(count * 2);
+  for (let i = 0; i < count; i++) {
+    const x = i % w;
+    const y = Math.floor(i / w);
+    referenceArray[i * 2] = (x + 0.5) / w;
+    referenceArray[i * 2 + 1] = (y + 0.5) / h;
+  }
+  g.setAttribute('position', new THREE.BufferAttribute(positionArray, 3));
+  g.setAttribute('reference', new THREE.BufferAttribute(referenceArray, 2));
+  return g;
+}
+let geometry = buildGeometry(PARTICLE_COUNT, texW, texH);
+const points = new THREE.Points(geometry, pointsMaterial);
+points.frustumCulled = false;
+scene.add(points);
+
+// Перестроение симуляции под другое число частиц
+function rebuildParticles(count) {
+  posRT.forEach((rt) => rt.dispose());
+  velRT.forEach((rt) => rt.dispose());
+  texW = Math.max(2, Math.round(Math.sqrt(count * 1.25)));
+  texH = Math.max(2, Math.round(count / texW));
+  posRT = [createRT(texW, texH), createRT(texW, texH)];
+  velRT = [createRT(texW, texH), createRT(texW, texH)];
+  readIdx = 0;
+  writeIdx = 1;
+  points.geometry.dispose();
+  points.geometry = buildGeometry(count, texW, texH);
+  triggerReset(resetMode);
+}
+
+// ===== Постобработка =====
+const composer = new EffectComposer(renderer);
+const renderPass = new RenderPass(scene, camera);
+composer.addPass(renderPass);
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth / 2, window.innerHeight / 2),
+  params.bloomStrength,
+  0.6,
+  0.15
+);
+composer.addPass(bloomPass);
+const outputPass = new OutputPass();
+composer.addPass(outputPass);
+
+// ===== GUI =====
+const gui = new GUI({ title: 'Параметры симуляции' });
+gui.add(params, 'gravity', 0, 300, 1).name('Сила гравитации курсора');
+gui.add(params, 'turbulence', 0, 6, 0.01).name('Турбулентность / завихрение');
+gui.add(params, 'damping', 0, 4, 0.01).name('Затухание скорости / трение');
+gui.add(params, 'particleSize', 0.5, 12, 0.1).name('Размер частиц').onChange((v) => {
+  pointsMaterial.uniforms.uSize.value = v;
+});
+gui.add(params, 'bloomStrength', 0, 3, 0.01).name('Интенсивность свечения (Bloom)').onChange((v) => {
+  bloomPass.strength = v;
+});
+gui.add(params, 'centralGravity', 0, 8000, 10).name('Притяжение к центру');
+gui.add(params, 'attractorEnabled').name('Притяжение ЛКМ включено').onChange(() => {
+  updateControlsButtons();
+  refreshMouseFlags();
+});
+gui.add(params, 'palette', { 'Неон': 0, 'Магма': 1, 'Изумруд': 2, 'Радуга': 3 }).name('Цветовая палитра').onChange((v) => {
+  pointsMaterial.uniforms.uPalette.value = v;
+});
+gui.add(params, 'bloomEnabled').name('Свечение (Bloom)').onChange((v) => {
+  bloomPass.enabled = v;
+});
+gui.add(params, 'particleCount', { '10 000': 10000, '25 000': 25000, '50 000': 50000 }).name('Число частиц').onChange((v) => {
+  rebuildParticles(v);
+});
+function applyScenario(shape, cfg) {
+  Object.assign(params, cfg);
+  triggerReset(shape);
+  gui.controllersRecursive().forEach((c) => c.updateDisplay());
+}
+const folderPresets = gui.addFolder('Пресеты формы');
+folderPresets.add({ fn: () => triggerReset(1) }, 'fn').name('Галактика');
+folderPresets.add({ fn: () => triggerReset(2) }, 'fn').name('Сфера');
+folderPresets.add({ fn: () => triggerReset(3) }, 'fn').name('Куб');
+folderPresets.add({ fn: () => triggerReset(4) }, 'fn').name('Взрыв из центра');
+folderPresets.add({ fn: () => triggerReset(5) }, 'fn').name('Тор');
+folderPresets.add({ fn: () => triggerReset(6) }, 'fn').name('Двойная спираль');
+folderPresets.add({ fn: () => triggerReset(7) }, 'fn').name('Туманность');
+folderPresets.add({ fn: () => triggerReset(8) }, 'fn').name('Песочные часы');
+folderPresets.open();
+const folderScenarios = gui.addFolder('Сценарии');
+folderScenarios.add({ fn: () => applyScenario(1, { turbulence: 0.6, damping: 0.3, centralGravity: 3000, bloomStrength: 1.2, gravity: 90 }) }, 'fn').name('Спокойная галактика');
+folderScenarios.add({ fn: () => applyScenario(2, { turbulence: 4, damping: 0.2, centralGravity: 800, bloomStrength: 1.5, gravity: 120 }) }, 'fn').name('Буря');
+folderScenarios.add({ fn: () => applyScenario(4, { turbulence: 1, damping: 1.5, centralGravity: 2000, bloomStrength: 2, gravity: 60 }) }, 'fn').name('Пульсар');
+folderScenarios.add({ fn: () => applyScenario(7, { turbulence: 1.2, damping: 0.8, centralGravity: 0, bloomStrength: 1.0, gravity: 90 }) }, 'fn').name('Туманность');
+folderScenarios.open();
+
+// ===== Ресайз =====
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+  pointsMaterial.uniforms.uPixelRatio.value = renderer.getPixelRatio();
+});
+
+// ===== Цикл анимации =====
+const clock = new THREE.Clock();
+const fpsEl = document.getElementById('fps');
+let fpsFrames = 0;
+let fpsAccum = 0;
+function animate() {
+  requestAnimationFrame(animate);
+  const delta = Math.min(clock.getDelta(), 0.033);
+  const time = clock.getElapsedTime();
+  fpsFrames++;
+  fpsAccum += delta;
+  if (fpsAccum >= 0.5) {
+    fpsEl.textContent = Math.round(fpsFrames / fpsAccum) + ' FPS';
+    fpsFrames = 0;
+    fpsAccum = 0;
+  }
+  stepSimulation(delta, time);
+  controls.update();
+  pointsMaterial.uniforms.uPosTex.value = posRT[readIdx].texture;
+  pointsMaterial.uniforms.uVelTex.value = velRT[readIdx].texture;
+  composer.render();
+}
+animate();
+</script>
+</body>
+</html>
